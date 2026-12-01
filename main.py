@@ -7365,6 +7365,10 @@ COLDIQ_EXHAUSTED_MAX_SECONDS = 3600.0
 # ColdIQ; only the state was.
 _exhausted_until: dict = {}
 _exhausted_streak: dict = {}
+# Wall clock, unlike _exhausted_until, which is monotonic and so cannot answer
+# "since when". The operator's question is "how long has this been empty" and a
+# monotonic deadline only answers "how much longer until we retry".
+_exhausted_since: dict = {}
 
 
 def provider_note_exhausted(provider: str, exhausted: bool, label: str = None) -> None:
@@ -7380,9 +7384,11 @@ def provider_note_exhausted(provider: str, exhausted: bool, label: str = None) -
     """
     if not exhausted:
         _exhausted_streak[provider] = 0
+        _exhausted_since.pop(provider, None)
         return
 
     streak = _exhausted_streak.get(provider, 0) + 1
+    _exhausted_since.setdefault(provider, time.time())
     _exhausted_streak[provider] = streak
     wait = min(COLDIQ_EXHAUSTED_SECONDS * (2 ** (streak - 1)),
                COLDIQ_EXHAUSTED_MAX_SECONDS)
@@ -9304,6 +9310,53 @@ async def health_check():
             f"SEARCH_PROVIDER={preferred} but no API key is configured for it; "
             f"searches are served by {prov}"
         ) if degraded else None,
+    }
+
+
+@app.get("/providers/status")
+async def providers_status(x_admin_key: Optional[str] = Header(default=None)):
+    """Which providers are configured, and which are out of credit right now.
+
+    The latches already existed and nothing could read them. A provider that
+    runs out of balance is skipped silently: the search still answers, with
+    fewer or no contacts, and downstream that reads as a weak ICP rather than
+    an empty wallet. The only way to find out was to read the service log and
+    notice a line saying it was skipping one.
+
+    Operator-only, like every endpoint behind require_operator. It names which
+    suppliers we buy from and which of their accounts are empty, which is not
+    a customer's business.
+
+    `out_of_credits` is the live latch. `retry_in_seconds` is what the backoff
+    is currently waiting, so a long one means it has been empty a while rather
+    than that it was just checked. `since` is wall-clock, so "empty since
+    yesterday" survives the backoff doubling.
+    """
+    require_operator(x_admin_key)
+    now_mono = time.monotonic()
+    providers = []
+    # Everything in the chain, plus any provider that has latched: monid and
+    # hunter are reached through a gateway rather than appearing in the order,
+    # and an operator still needs to see them run dry.
+    names = list(dict.fromkeys(list(PROVIDER_ORDER) + sorted(_exhausted_until.keys())))
+    for name in names:
+        until = _exhausted_until.get(name, 0.0)
+        out = now_mono < until
+        providers.append({
+            "provider": name,
+            "configured": provider_configured(name),
+            "out_of_credits": out,
+            "retry_in_seconds": int(max(0.0, until - now_mono)) if out else 0,
+            "consecutive_empty_checks": _exhausted_streak.get(name, 0),
+            "since": (datetime.fromtimestamp(_exhausted_since[name], tz=timezone.utc).isoformat()
+                      if out and name in _exhausted_since else None),
+        })
+    empty = [p["provider"] for p in providers if p["out_of_credits"]]
+    return {
+        "providers": providers,
+        "out_of_credits": empty,
+        "any_out_of_credits": bool(empty),
+        "chain": provider_chain(),
     }
 
 
