@@ -9,6 +9,7 @@ import asyncio
 import os
 import time
 import unittest
+from unittest.mock import patch
 
 # The same defaults test_search_features.py sets, and for the same reason:
 # settings are read when main is imported, and unittest discovery imports this
@@ -114,3 +115,108 @@ class ProviderStatusTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FiberCreditsTests(unittest.TestCase):
+    """What Fiber says is left, which the latch alone cannot report.
+
+    provider_note_exhausted can say a 402 happened. It cannot say how much is
+    left or when the period resets, so "empty" and "40 credits left and the
+    next page costs 2" look the same from the panel.
+    """
+
+    def setUp(self):
+        main._exhausted_until.clear()
+        main._exhausted_streak.clear()
+        main._exhausted_since.clear()
+        self._key = main.settings.fiber_api_key
+        self._admin = main.settings.admin_api_key
+        main.settings.admin_api_key = "operator-key"
+
+    def tearDown(self):
+        main.settings.fiber_api_key = self._key
+        main.settings.admin_api_key = self._admin
+        main._exhausted_until.clear()
+        main._exhausted_streak.clear()
+        main._exhausted_since.clear()
+
+    def test_returns_none_without_a_key(self):
+        main.settings.fiber_api_key = ""
+        self.assertIsNone(asyncio.run(main.fiber_org_credits()))
+
+    def test_reads_the_first_organization_row(self):
+        main.settings.fiber_api_key = "k"
+        body = {"output": [{"organizationId": "o1", "max": 5000, "used": 4980,
+                            "available": 20, "usagePeriodResetsOn": "2026-12-31"}]}
+
+        class Resp:
+            status_code = 200
+            def json(self): return body
+
+        class Client:
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def get(self, url, params=None):
+                # The key may only go in the query string here, and nothing
+                # may log this URL: fiber_call prints its path and body on
+                # every request, and doing that here writes the key into the
+                # Railway logs.
+                assert params and params.get("apiKey") == "k", "key must be a query param"
+                assert "get-org-credits" in url
+                return Resp()
+
+        with patch.object(main.httpx, "AsyncClient", lambda *a, **k: Client()):
+            got = asyncio.run(main.fiber_org_credits())
+        self.assertEqual(got, {"available": 20, "max": 5000, "used": 4980, "resets_on": "2026-12-31"})
+
+    def test_survives_a_bad_shape_without_raising(self):
+        main.settings.fiber_api_key = "k"
+        for body in ({}, {"output": []}, {"output": "nope"}, {"output": [None]}):
+            class Resp:
+                status_code = 200
+                def json(self, _b=body): return _b
+
+            class Client:
+                async def __aenter__(self): return self
+                async def __aexit__(self, *a): return False
+                async def get(self, url, params=None): return Resp()
+
+            with patch.object(main.httpx, "AsyncClient", lambda *a, **k: Client()):
+                self.assertIsNone(asyncio.run(main.fiber_org_credits()), body)
+
+    def test_a_non_200_is_not_a_crash(self):
+        main.settings.fiber_api_key = "k"
+
+        class Resp:
+            status_code = 500
+            def json(self): raise AssertionError("must not parse a non-200")
+
+        class Client:
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def get(self, url, params=None): return Resp()
+
+        with patch.object(main.httpx, "AsyncClient", lambda *a, **k: Client()):
+            self.assertIsNone(asyncio.run(main.fiber_org_credits()))
+
+    def test_the_panel_carries_the_balance(self):
+        main.settings.fiber_api_key = "k"
+
+        async def fake_credits():
+            return {"available": 20, "max": 5000, "used": 4980, "resets_on": "2026-12-31"}
+
+        with patch.object(main, "fiber_org_credits", fake_credits):
+            out = asyncio.run(main.providers_status(x_admin_key="operator-key"))
+        fiber = next(p for p in out["providers"] if p["provider"] == "fiber")
+        self.assertEqual(fiber["credits"]["available"], 20)
+        # Low but not latched: the distinction the panel exists to show.
+        self.assertFalse(fiber["out_of_credits"])
+
+    def test_no_balance_key_when_fiber_cannot_be_asked(self):
+        async def none_credits():
+            return None
+
+        with patch.object(main, "fiber_org_credits", none_credits):
+            out = asyncio.run(main.providers_status(x_admin_key="operator-key"))
+        fiber = next(p for p in out["providers"] if p["provider"] == "fiber")
+        self.assertNotIn("credits", fiber)
