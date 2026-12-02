@@ -3611,6 +3611,58 @@ def industry_is_expressible(value: str) -> bool:
     return bool(linkedin_industry(value) or modern_linkedin_industry(value))
 
 
+async def fiber_org_credits() -> Optional[dict]:
+    """What Fiber says is left, which is the number the operator wants.
+
+    The latch in provider_note_exhausted can only report that a 402 happened.
+    It cannot say how much is left, how much the period allows, or when it
+    resets, so "Fiber is empty" and "Fiber has 40 credits and the next page
+    costs 2" look identical from here.
+
+    GET /v1/get-org-credits is documented as free and rate limited at 120/min,
+    which is what makes this safe to call on an operator page view. It is also
+    the one Fiber call that still answers when the balance is zero -- a free
+    endpoint has nothing to refuse -- so it is exactly the reading you need at
+    the moment everything else is 402ing.
+
+    The key goes in the query string because that is the only way this endpoint
+    takes it, which is also why nothing here logs the URL. fiber_call logs its
+    path and body for every request; doing that here would write the key into
+    the Railway logs.
+    """
+    if not settings.fiber_api_key:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                f"{FIBER_BASE}/v1/get-org-credits",
+                params={"apiKey": settings.fiber_api_key},
+            )
+    except httpx.HTTPError as exc:
+        print(f"Fiber get-org-credits unreachable: {exc}")
+        return None
+    if resp.status_code != 200:
+        print(f"Fiber get-org-credits status: {resp.status_code}")
+        return None
+    try:
+        payload = resp.json()
+    except ValueError:
+        return None
+
+    # The response is an output array; one organization per key in practice,
+    # and the first row is the one this key belongs to.
+    rows = payload.get("output") if isinstance(payload, dict) else None
+    row = rows[0] if isinstance(rows, list) and rows else None
+    if not isinstance(row, dict):
+        return None
+    return {
+        "available": row.get("available"),
+        "max": row.get("max"),
+        "used": row.get("used"),
+        "resets_on": row.get("usagePeriodResetsOn"),
+    }
+
+
 async def fiber_call(path: str, body: dict) -> tuple:
     """Call Fiber. Returns (status_code, parsed body or None).
 
@@ -9351,6 +9403,14 @@ async def providers_status(x_admin_key: Optional[str] = Header(default=None)):
             "since": (datetime.fromtimestamp(_exhausted_since[name], tz=timezone.utc).isoformat()
                       if out and name in _exhausted_since else None),
         })
+    # The one provider that can say how much is left rather than only that it
+    # ran out. Free, and it answers when everything else is 402ing.
+    credits = await fiber_org_credits()
+    if credits:
+        for row in providers:
+            if row["provider"] == "fiber":
+                row["credits"] = credits
+
     empty = [p["provider"] for p in providers if p["out_of_credits"]]
     return {
         "providers": providers,
