@@ -218,3 +218,139 @@ class VendorBalanceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeTextResp(FakeResp):
+    def __init__(self, status, body, text=""):
+        super().__init__(status, body)
+        self.text = text
+
+
+def sequence_client(replies, calls):
+    """Each request gets the next (status, body[, text]) in turn."""
+    queue = list(replies)
+
+    def answer():
+        status, body, *rest = queue.pop(0)
+        return FakeTextResp(status, body, rest[0] if rest else "")
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, headers=None, params=None):
+            calls.append(("GET", url, headers or {}, params))
+            return answer()
+
+        async def post(self, url, headers=None, json=None):
+            calls.append(("POST", url, headers or {}, json))
+            return answer()
+
+    return lambda *a, **k: Client()
+
+
+class EnrichAndMoltsetsBalanceTests(unittest.TestCase):
+    """Both read nothing live: Enrich.so's reply is only published as a
+    schema, and MoltSets documents get_account on its MCP endpoint, not the
+    REST tools endpoint the search uses. Each now reads the shapes either can
+    send, and says why when it still finds no number."""
+
+    def setUp(self):
+        main._balance_cache.clear()
+        main._balance_notes.clear()
+        self._saved = {k: getattr(main.settings, k) for k in KEYS}
+        for k, v in KEYS.items():
+            setattr(main.settings, k, v)
+        self._admin = main.settings.admin_api_key
+        main.settings.admin_api_key = "operator-key"
+
+    def tearDown(self):
+        main._balance_cache.clear()
+        main._balance_notes.clear()
+        for k, v in self._saved.items():
+            setattr(main.settings, k, v)
+        main.settings.admin_api_key = self._admin
+
+    def run_seq(self, reader, replies):
+        calls = []
+        with patch.object(main.httpx, "AsyncClient", sequence_client(replies, calls)):
+            got = asyncio.run(reader())
+        return got, calls
+
+    def test_enrichso_reads_the_balance_in_any_of_its_likely_shapes(self):
+        for body, want in (({"data": {"balance": {"credits": 12}}}, 12),
+                           ({"balance": 5}, 5),
+                           ({"success": True, "data": {"credits": "1,200"}}, 1200),
+                           ({"data": {"wallet": {"available": 7.5}}}, 7.5)):
+            got, _ = self.run_seq(main.enrichso_balance, [(200, body)])
+            self.assertEqual(got["remaining"], want, body)
+
+    def test_enrichso_sends_json_headers_and_retries_with_a_bearer_token(self):
+        got, calls = self.run_seq(main.enrichso_balance,
+                                  [(401, {"success": False}), (200, {"data": {"balance": 840}})])
+        self.assertEqual(got["remaining"], 840)
+        self.assertEqual(calls[0][2]["x-api-key"], "sk_secret-enrich")
+        self.assertEqual(calls[0][2]["Accept"], "application/json")
+        self.assertEqual(calls[1][2]["Authorization"], "Bearer sk_secret-enrich")
+        self.assertNotIn("x-api-key", calls[1][2])
+
+    def test_enrichso_says_why_it_read_nothing(self):
+        got, _ = self.run_seq(main.enrichso_balance, [(200, {"success": True, "data": {"plan": "pro"}})])
+        self.assertIsNone(got)
+        self.assertIn("fields: data, success", main._balance_notes["enrichso"])
+        got, _ = self.run_seq(main.enrichso_balance, [(403, {}), (403, {})])
+        self.assertIsNone(got)
+        self.assertIn("403", main._balance_notes["enrichso"])
+
+    def test_moltsets_rest_reply_wrapped_in_results(self):
+        got, calls = self.run_seq(main.moltsets_balance,
+                                  [(200, {"status": "ok", "results": {"credit_balance": 250, "unlimited": False}})])
+        self.assertEqual(got["remaining"], 250)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][2]["User-Agent"], main.MOLTSETS_USER_AGENT)
+
+    def test_moltsets_falls_back_to_the_documented_mcp_call(self):
+        account = '{"id":"x","plan":"free","credit_balance":180,"unlimited":false}'
+        mcp = {"jsonrpc": "2.0", "id": 1,
+               "result": {"content": [{"type": "text", "text": account}], "isError": False}}
+        got, calls = self.run_seq(main.moltsets_balance, [(404, {"error": "unknown tool"}), (200, mcp)])
+        self.assertEqual(got["remaining"], 180)
+        self.assertEqual(calls[1][1], main.MOLTSETS_MCP_URL)
+        self.assertEqual(calls[1][3]["params"]["name"], "get_account")
+        self.assertEqual(calls[1][2]["User-Agent"], main.MOLTSETS_USER_AGENT)
+
+    def test_moltsets_reads_an_event_stream_reply(self):
+        account = '{"credit_balance":42,"unlimited":false}'
+        import json as _json
+        frame = _json.dumps({"jsonrpc": "2.0", "id": 1,
+                             "result": {"content": [{"type": "text", "text": account}]}})
+        got, _ = self.run_seq(main.moltsets_balance,
+                              [(403, {}), (200, ValueError("sse"), f"event: message\ndata: {frame}\n\n")])
+        self.assertEqual(got["remaining"], 42)
+
+    def test_moltsets_note_names_both_attempts_without_the_key(self):
+        got, _ = self.run_seq(main.moltsets_balance, [(403, {}), (401, {})])
+        self.assertIsNone(got)
+        note = main._balance_notes["moltsets"]
+        self.assertIn("403", note)
+        self.assertIn("401", note)
+        self.assertNotIn("secret-molt", note)
+
+    def test_status_shows_why_a_vendor_has_no_balance(self):
+        async def failing():
+            main._balance_note("enrichso", "balance call answered 403")
+            return None
+
+        async def nothing():
+            return None
+
+        readers = {name: nothing for name in main.BALANCE_READERS}
+        readers["enrichso"] = failing
+        with patch.object(main, "BALANCE_READERS", readers):
+            out = asyncio.run(main.providers_status(x_admin_key="operator-key"))
+        rows = {p["provider"]: p for p in out["providers"]}
+        self.assertEqual(rows["enrichso"]["balance_note"], "balance call answered 403")
+        self.assertNotIn("balance", rows["enrichso"])

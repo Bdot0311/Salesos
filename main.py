@@ -9389,6 +9389,21 @@ BALANCE_TIMEOUT_SECONDS = 6.0
 # that a top-up shows within the minute.
 BALANCE_CACHE_SECONDS = 60
 _balance_cache: dict = {}
+# Why a vendor's last balance read gave no number, in a few words with no key
+# or URL in them ("status 403", "reply had no balance (fields: a, b)"). The
+# panel shows it, so a vendor that never reads is not a mystery that needs the
+# Railway log to explain.
+_balance_notes: dict = {}
+
+
+def _balance_note(name: str, text: str) -> None:
+    _balance_notes[name] = text[:160]
+
+
+def _reply_fields(body) -> str:
+    if isinstance(body, dict):
+        return ", ".join(sorted(str(k) for k in body)[:8]) or "none"
+    return type(body).__name__
 
 
 def _balance_number(value) -> Optional[float]:
@@ -9420,9 +9435,13 @@ def _balance(remaining, limit=None, resets_on=None, breakdown=None, unit="credit
     }
 
 
-async def _balance_request(name: str, method: str, url: str, headers: dict,
-                           json_body=None) -> Optional[dict]:
-    """One balance call. Returns the parsed JSON object, or None."""
+async def _balance_fetch(name: str, method: str, url: str, headers: dict,
+                         json_body=None):
+    """One balance call. Returns (status, parsed JSON or None, raw text).
+
+    Status 0 means it never answered. Only the status or the error's type is
+    printed, never the URL or a header.
+    """
     try:
         async with httpx.AsyncClient(timeout=BALANCE_TIMEOUT_SECONDS) as client:
             if method == "POST":
@@ -9431,15 +9450,59 @@ async def _balance_request(name: str, method: str, url: str, headers: dict,
                 resp = await client.get(url, headers=headers)
     except httpx.HTTPError as exc:
         print(f"{name} balance unreachable: {type(exc).__name__}")
-        return None
+        _balance_note(name, f"did not answer ({type(exc).__name__})")
+        return 0, None, ""
     if resp.status_code != 200:
         print(f"{name} balance status: {resp.status_code}")
-        return None
+        _balance_note(name, f"balance call answered {resp.status_code}")
     try:
         body = resp.json()
     except ValueError:
+        body = None
+    text = getattr(resp, "text", "")
+    return resp.status_code, body, text if isinstance(text, str) else ""
+
+
+async def _balance_request(name: str, method: str, url: str, headers: dict,
+                           json_body=None) -> Optional[dict]:
+    """One balance call. Returns the parsed JSON object, or None."""
+    status, body, _ = await _balance_fetch(name, method, url, headers, json_body)
+    if status != 200:
         return None
-    return body if isinstance(body, dict) else None
+    if not isinstance(body, dict):
+        _balance_note(name, "balance reply was not JSON")
+        return None
+    return body
+
+
+# Names a vendor might give the number that is left, most specific first.
+_BALANCE_KEYS = ("credit_balance", "balance", "credits", "available_credits",
+                 "remaining_credits", "available", "remaining", "amount")
+
+
+def _find_balance(obj, depth: int = 0):
+    """The first number under a balance-like name, looking one level into
+    `data`, `results`, `result`, `wallet` or `account`, and into a balance
+    that is itself an object ({"balance": {"credits": 12}})."""
+    if not isinstance(obj, dict) or depth > 3:
+        return None
+    for key in _BALANCE_KEYS:
+        if key not in obj:
+            continue
+        value = obj[key]
+        if isinstance(value, dict):
+            inner = _find_balance(value, depth + 1)
+            if inner is not None:
+                return inner
+            continue
+        n = _balance_number(value)
+        if n is not None:
+            return n
+    for wrapper in ("data", "results", "result", "wallet", "account"):
+        inner = _find_balance(obj.get(wrapper), depth + 1)
+        if inner is not None:
+            return inner
+    return None
 
 
 async def fiber_balance() -> Optional[dict]:
@@ -9478,13 +9541,30 @@ async def crustdata_balance() -> Optional[dict]:
 
 
 async def enrichso_balance() -> Optional[dict]:
-    """GET /wallet/balance on the v3 API: {"success": true, "data": {"balance": n}}."""
+    """GET /wallet/balance on the v3 API: {"success": true, "data": {"balance": n}}.
+
+    The spec takes the key as x-api-key or as a Bearer token. The search sends
+    x-api-key with JSON Accept and Content-Type headers, so this does the same,
+    and asks once more with a Bearer token if the first is refused. The reply
+    is read loosely, because the published shape is a schema, not a sample.
+    """
     if not settings.enrichso_api_key:
         return None
-    body = await _balance_request("enrichso", "GET", f"{ENRICHSO_BASE}/wallet/balance",
-                                  {"x-api-key": settings.enrichso_api_key})
-    data = (body or {}).get("data")
-    return _balance(data.get("balance")) if isinstance(data, dict) else None
+    url = f"{ENRICHSO_BASE}/wallet/balance"
+    common = {"Accept": "application/json", "Content-Type": "application/json"}
+    status, body, _ = await _balance_fetch(
+        "enrichso", "GET", url, {**common, "x-api-key": settings.enrichso_api_key})
+    if status in (401, 403):
+        status, body, _ = await _balance_fetch(
+            "enrichso", "GET", url,
+            {**common, "Authorization": f"Bearer {settings.enrichso_api_key}"})
+    if status != 200:
+        return None
+    remaining = _find_balance(body)
+    if remaining is None:
+        _balance_note("enrichso", f"reply had no balance (fields: {_reply_fields(body)})")
+        return None
+    return _balance(remaining)
 
 
 async def wiza_balance() -> Optional[dict]:
@@ -9538,20 +9618,89 @@ async def findymail_balance() -> Optional[dict]:
     return _balance(headline, breakdown=breakdown if len(breakdown) > 1 else None)
 
 
+# MoltSets documents get_account only on its MCP endpoint, where the account
+# comes back as a JSON string inside result.content[0].text. The REST tools
+# endpoint the search uses wraps answers in {"status", "results"}.
+MOLTSETS_MCP_URL = "https://app.moltsets.com/mcp/"
+
+
+def _moltsets_account(payload) -> Optional[dict]:
+    """The account object from any of MoltSets' wrappers, or None."""
+    if not isinstance(payload, dict):
+        return None
+    if "credit_balance" in payload or "unlimited" in payload:
+        return payload
+    for key in ("results", "data", "account"):
+        found = _moltsets_account(payload.get(key))
+        if found:
+            return found
+    result = payload.get("result")
+    if isinstance(result, dict):
+        found = _moltsets_account(result)
+        if found:
+            return found
+        for part in result.get("content") or []:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                try:
+                    found = _moltsets_account(json.loads(part["text"]))
+                except ValueError:
+                    continue
+                if found:
+                    return found
+    return None
+
+
+def _sse_json(text: str):
+    """The last JSON object in a text/event-stream reply's data lines."""
+    found = None
+    for line in (text or "").splitlines():
+        if line.startswith("data:"):
+            try:
+                found = json.loads(line[5:].strip())
+            except ValueError:
+                continue
+    return found
+
+
 async def moltsets_balance() -> Optional[dict]:
-    """The get_account tool, which reports `credit_balance` and `unlimited`."""
+    """The get_account tool, which reports `credit_balance` and `unlimited`.
+
+    Asked on the REST tools endpoint first, with the User-Agent MoltSets needs
+    (without it they answer 403 before checking the key), then on the MCP
+    endpoint where get_account is documented.
+    """
     if not settings.moltsets_api_key:
         return None
-    body = await _balance_request("moltsets", "POST", f"{MOLTSETS_BASE}/get_account",
-                                  {"Authorization": f"Bearer {settings.moltsets_api_key}"},
-                                  json_body={})
-    if not body:
-        return None
-    account = body.get("data") if isinstance(body.get("data"), dict) else body
+    auth = {"Authorization": f"Bearer {settings.moltsets_api_key}",
+            "User-Agent": MOLTSETS_USER_AGENT}
+    status, body, _ = await _balance_fetch(
+        "moltsets", "POST", f"{MOLTSETS_BASE}/get_account",
+        {**auth, "Content-Type": "application/json", "Accept": "application/json"},
+        json_body={})
+    account = _moltsets_account(body) if status == 200 else None
+    if account is None:
+        rest_note = (f"reply had no balance (fields: {_reply_fields(body)})" if status == 200
+                     else _balance_notes.get("moltsets", "no answer"))
+        status, body, text = await _balance_fetch(
+            "moltsets", "POST", MOLTSETS_MCP_URL,
+            {**auth, "Content-Type": "application/json",
+             "Accept": "application/json, text/event-stream"},
+            json_body={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "get_account", "arguments": {}}})
+        if status == 200:
+            account = _moltsets_account(body if body is not None else _sse_json(text))
+        if account is None:
+            mcp_note = (f"reply had no balance (fields: {_reply_fields(body)})" if status == 200
+                        else _balance_notes.get("moltsets", "no answer"))
+            _balance_note("moltsets", f"tools: {rest_note}; MCP: {mcp_note}")
+            return None
     if account.get("unlimited") is True:
         return {"remaining": None, "limit": None, "resets_on": None, "unit": "credits",
                 "breakdown": None, "unlimited": True}
-    return _balance(account.get("credit_balance"))
+    balance = _balance(account.get("credit_balance"))
+    if balance is None:
+        _balance_note("moltsets", "account had no credit_balance")
+    return balance
 
 
 # Only vendors that publish a balance call. The rest (ColdIQ, GetLeads,
@@ -9574,10 +9723,13 @@ async def vendor_balances() -> dict:
     names = list(BALANCE_READERS)
     stale = [n for n in names if now - _balance_cache.get(n, (-1e9, None))[0] > BALANCE_CACHE_SECONDS]
     if stale:
+        for name in stale:
+            _balance_notes.pop(name, None)
         results = await asyncio.gather(*(BALANCE_READERS[n]() for n in stale), return_exceptions=True)
         for name, result in zip(stale, results):
             if isinstance(result, Exception):
                 print(f"{name} balance failed: {type(result).__name__}")
+                _balance_note(name, f"balance read failed ({type(result).__name__})")
                 result = None
             _balance_cache[name] = (now, result)
     return {n: _balance_cache[n][1] for n in names if _balance_cache.get(n, (0, None))[1]}
@@ -9629,6 +9781,9 @@ async def providers_status(x_admin_key: Optional[str] = Header(default=None)):
     for row in providers:
         if row["provider"] in balances:
             row["balance"] = balances[row["provider"]]
+        elif row["provider"] in BALANCE_READERS and _balance_notes.get(row["provider"]):
+            # Why a vendor that publishes a balance call shows no number.
+            row["balance_note"] = _balance_notes[row["provider"]]
         if row["provider"] == "fiber" and fiber_raw:
             row["credits"] = fiber_raw
     # A vendor with a balance call but outside the chain still belongs on the
