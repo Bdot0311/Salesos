@@ -3639,7 +3639,9 @@ async def fiber_org_credits() -> Optional[dict]:
                 params={"apiKey": settings.fiber_api_key},
             )
     except httpx.HTTPError as exc:
-        print(f"Fiber get-org-credits unreachable: {exc}")
+        # The error's type only: an httpx error can carry the request URL,
+        # and this URL holds the key.
+        print(f"Fiber get-org-credits unreachable: {type(exc).__name__}")
         return None
     if resp.status_code != 200:
         print(f"Fiber get-org-credits status: {resp.status_code}")
@@ -9365,6 +9367,222 @@ async def health_check():
     }
 
 
+# ---------------------------------------------------------------------------
+# Vendor balances: how much is left on each account, where the vendor says.
+#
+# The latch above can only say an account already ran dry. An operator wants
+# to top up before that, so each vendor that publishes a balance call is asked
+# for it here. Every one of these is a free read on the vendor's side.
+#
+# Rules every reader keeps:
+#   * The key travels in a header (Fiber's query string is the one exception,
+#     in fiber_org_credits), and nothing here prints a URL, a header or a body,
+#     so no key reaches the Railway logs. Only a status code is printed.
+#   * Any failure (no key, unreachable, non-200, an unexpected shape) is None,
+#     and the panel then shows no number rather than a zero it never read.
+#   * Each call has a short timeout and they run together, because the admin
+#     panel's own call to /providers/status gives up after 10 seconds.
+# ---------------------------------------------------------------------------
+
+BALANCE_TIMEOUT_SECONDS = 6.0
+# Long enough that a page reload does not ask every vendor again, short enough
+# that a top-up shows within the minute.
+BALANCE_CACHE_SECONDS = 60
+_balance_cache: dict = {}
+
+
+def _balance_number(value) -> Optional[float]:
+    """A count from a vendor body: ints stay ints, numeric strings count."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value) if float(value).is_integer() else float(value)
+    if isinstance(value, str):
+        try:
+            n = float(value.strip().replace(",", ""))
+        except ValueError:
+            return None
+        return int(n) if n.is_integer() else n
+    return None
+
+
+def _balance(remaining, limit=None, resets_on=None, breakdown=None, unit="credits") -> Optional[dict]:
+    remaining = _balance_number(remaining)
+    breakdown = {k: v for k, v in (breakdown or {}).items() if v is not None} or None
+    if remaining is None and not breakdown:
+        return None
+    return {
+        "remaining": remaining,
+        "limit": _balance_number(limit) or None,
+        "resets_on": resets_on if isinstance(resets_on, str) and resets_on else None,
+        "unit": unit,
+        "breakdown": breakdown,
+    }
+
+
+async def _balance_request(name: str, method: str, url: str, headers: dict,
+                           json_body=None) -> Optional[dict]:
+    """One balance call. Returns the parsed JSON object, or None."""
+    try:
+        async with httpx.AsyncClient(timeout=BALANCE_TIMEOUT_SECONDS) as client:
+            if method == "POST":
+                resp = await client.post(url, headers=headers, json=json_body)
+            else:
+                resp = await client.get(url, headers=headers)
+    except httpx.HTTPError as exc:
+        print(f"{name} balance unreachable: {type(exc).__name__}")
+        return None
+    if resp.status_code != 200:
+        print(f"{name} balance status: {resp.status_code}")
+        return None
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+async def fiber_balance() -> Optional[dict]:
+    raw = await fiber_org_credits()
+    if not raw:
+        return None
+    balance = _balance(raw.get("available"), raw.get("max"), raw.get("resets_on"))
+    if balance:
+        # Carried so /providers/status can keep Fiber's original `credits`
+        # object without asking Fiber twice; removed before it is returned.
+        balance["_fiber_credits"] = raw
+    return balance
+
+
+async def crustdata_balance() -> Optional[dict]:
+    """GET /account/credits: free, 300/min, needs the x-api-version header."""
+    if not settings.crustdata_api_key:
+        return None
+    body = await _balance_request("crustdata", "GET", f"{CRUSTDATA_BASE}/account/credits", {
+        "Authorization": f"Bearer {settings.crustdata_api_key}",
+        "x-api-version": CRUSTDATA_VERSION,
+    })
+    account = (body or {}).get("account")
+    if not isinstance(account, dict):
+        return None
+    remaining = account.get("credits")
+    # A key with its own monthly limit can 402 while the account still has
+    # credit, so the lower of the two is what is really left for this service.
+    budget = account.get("api_key_budget")
+    key_left = _balance_number(budget.get("remaining_credits")) if isinstance(budget, dict) else None
+    acct_left = _balance_number(remaining)
+    if key_left is not None and (acct_left is None or key_left < acct_left):
+        remaining = key_left
+    return _balance(remaining, account.get("recurring_credits"),
+                    account.get("recurring_credits_refresh_date"))
+
+
+async def enrichso_balance() -> Optional[dict]:
+    """GET /wallet/balance on the v3 API: {"success": true, "data": {"balance": n}}."""
+    if not settings.enrichso_api_key:
+        return None
+    body = await _balance_request("enrichso", "GET", f"{ENRICHSO_BASE}/wallet/balance",
+                                  {"x-api-key": settings.enrichso_api_key})
+    data = (body or {}).get("data")
+    return _balance(data.get("balance")) if isinstance(data, dict) else None
+
+
+async def wiza_balance() -> Optional[dict]:
+    """GET /meta/credits: {"credits": {"email_credits", "phone_credits", "export_credits", "api_credits"}}.
+
+    The API spends API credits, so those are the headline; the rest are shown
+    beside it because Wiza sells them separately.
+    """
+    if not settings.wiza_api_key:
+        return None
+    body = await _balance_request("wiza", "GET", f"{WIZA_BASE}/meta/credits",
+                                  {"Authorization": f"Bearer {settings.wiza_api_key}"})
+    credits = (body or {}).get("credits")
+    if not isinstance(credits, dict):
+        return None
+    breakdown = {
+        "email": _balance_number(credits.get("email_credits")),
+        "phone": _balance_number(credits.get("phone_credits")),
+        "export": _balance_number(credits.get("export_credits")),
+        "api": _balance_number(credits.get("api_credits")),
+    }
+    headline = breakdown["api"] if breakdown["api"] is not None else breakdown["email"]
+    return _balance(headline, breakdown=breakdown)
+
+
+async def findymail_balance() -> Optional[dict]:
+    """GET /api/credits.
+
+    Findymail lists this call but its response is not published in a form we
+    could read, so it is parsed loosely: a top-level or `data` number under a
+    credit-like name, and any other numbers beside it as a breakdown. Nothing
+    is reported unless one of those names is present.
+    """
+    if not settings.findymail_api_key:
+        return None
+    body = await _balance_request("findymail", "GET", f"{FINDYMAIL_BASE}/api/credits",
+                                  {"Authorization": f"Bearer {settings.findymail_api_key}",
+                                   "Accept": "application/json"})
+    if not body:
+        return None
+    data = body.get("data") if isinstance(body.get("data"), dict) else body
+    headline = None
+    for key in ("credits", "remaining", "available", "balance", "finder_credits"):
+        headline = _balance_number(data.get(key))
+        if headline is not None:
+            break
+    breakdown = {k: _balance_number(v) for k, v in data.items()
+                 if "credit" in k.lower() and _balance_number(v) is not None}
+    if headline is None and not breakdown:
+        return None
+    return _balance(headline, breakdown=breakdown if len(breakdown) > 1 else None)
+
+
+async def moltsets_balance() -> Optional[dict]:
+    """The get_account tool, which reports `credit_balance` and `unlimited`."""
+    if not settings.moltsets_api_key:
+        return None
+    body = await _balance_request("moltsets", "POST", f"{MOLTSETS_BASE}/get_account",
+                                  {"Authorization": f"Bearer {settings.moltsets_api_key}"},
+                                  json_body={})
+    if not body:
+        return None
+    account = body.get("data") if isinstance(body.get("data"), dict) else body
+    if account.get("unlimited") is True:
+        return {"remaining": None, "limit": None, "resets_on": None, "unit": "credits",
+                "breakdown": None, "unlimited": True}
+    return _balance(account.get("credit_balance"))
+
+
+# Only vendors that publish a balance call. The rest (ColdIQ, GetLeads,
+# Bytemine, RouterGrowth, ContactOut, Monid, Hunter, Treg) answer 402 when
+# empty but offer no way to ask how much is left, so the panel shows only
+# whether they are answering.
+BALANCE_READERS = {
+    "fiber": fiber_balance,
+    "crustdata": crustdata_balance,
+    "enrichso": enrichso_balance,
+    "wiza": wiza_balance,
+    "findymail": findymail_balance,
+    "moltsets": moltsets_balance,
+}
+
+
+async def vendor_balances() -> dict:
+    """{vendor: balance} for every vendor with a key and a balance call."""
+    now = time.monotonic()
+    names = list(BALANCE_READERS)
+    stale = [n for n in names if now - _balance_cache.get(n, (-1e9, None))[0] > BALANCE_CACHE_SECONDS]
+    if stale:
+        results = await asyncio.gather(*(BALANCE_READERS[n]() for n in stale), return_exceptions=True)
+        for name, result in zip(stale, results):
+            if isinstance(result, Exception):
+                print(f"{name} balance failed: {type(result).__name__}")
+                result = None
+            _balance_cache[name] = (now, result)
+    return {n: _balance_cache[n][1] for n in names if _balance_cache.get(n, (0, None))[1]}
+
+
 @app.get("/providers/status")
 async def providers_status(x_admin_key: Optional[str] = Header(default=None)):
     """Which providers are configured, and which are out of credit right now.
@@ -9403,13 +9621,24 @@ async def providers_status(x_admin_key: Optional[str] = Header(default=None)):
             "since": (datetime.fromtimestamp(_exhausted_since[name], tz=timezone.utc).isoformat()
                       if out and name in _exhausted_since else None),
         })
-    # The one provider that can say how much is left rather than only that it
-    # ran out. Free, and it answers when everything else is 402ing.
-    credits = await fiber_org_credits()
-    if credits:
-        for row in providers:
-            if row["provider"] == "fiber":
-                row["credits"] = credits
+    # How much is left, from every vendor that publishes a balance call. Fiber
+    # keeps its original `credits` object for the panels already reading it;
+    # every vendor with a reading also gets `balance` in one shape.
+    balances = {name: dict(b) for name, b in (await vendor_balances()).items()}
+    fiber_raw = balances["fiber"].pop("_fiber_credits", None) if "fiber" in balances else None
+    for row in providers:
+        if row["provider"] in balances:
+            row["balance"] = balances[row["provider"]]
+        if row["provider"] == "fiber" and fiber_raw:
+            row["credits"] = fiber_raw
+    # A vendor with a balance call but outside the chain still belongs on the
+    # operator's list of accounts to keep topped up.
+    listed = {row["provider"] for row in providers}
+    for name, balance in balances.items():
+        if name not in listed:
+            providers.append({"provider": name, "configured": True, "out_of_credits": False,
+                              "retry_in_seconds": 0, "consecutive_empty_checks": 0,
+                              "since": None, "balance": balance})
 
     empty = [p["provider"] for p in providers if p["out_of_credits"]]
     return {

@@ -27,6 +27,16 @@ from fastapi import HTTPException
 
 class ProviderStatusTests(unittest.TestCase):
     def setUp(self):
+        main._balance_cache.clear()
+        # No test here may reach a real vendor: every balance reader but
+        # Fiber's (whose fiber_org_credits the tests patch) answers nothing.
+        async def _no_balance():
+            return None
+        readers = {name: _no_balance for name in main.BALANCE_READERS}
+        readers["fiber"] = main.fiber_balance
+        self._readers = patch.object(main, "BALANCE_READERS", readers)
+        self._readers.start()
+        self.addCleanup(self._readers.stop)
         main._exhausted_until.clear()
         main._exhausted_streak.clear()
         main._exhausted_since.clear()
@@ -126,6 +136,16 @@ class FiberCreditsTests(unittest.TestCase):
     """
 
     def setUp(self):
+        main._balance_cache.clear()
+        # No test here may reach a real vendor: every balance reader but
+        # Fiber's (whose fiber_org_credits the tests patch) answers nothing.
+        async def _no_balance():
+            return None
+        readers = {name: _no_balance for name in main.BALANCE_READERS}
+        readers["fiber"] = main.fiber_balance
+        self._readers = patch.object(main, "BALANCE_READERS", readers)
+        self._readers.start()
+        self.addCleanup(self._readers.stop)
         main._exhausted_until.clear()
         main._exhausted_streak.clear()
         main._exhausted_since.clear()
