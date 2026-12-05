@@ -9385,6 +9385,13 @@ async def health_check():
 # ---------------------------------------------------------------------------
 
 BALANCE_TIMEOUT_SECONDS = 6.0
+# Crustdata's credits call has been seen taking longer than six seconds. The
+# admin panel gives up on /providers/status at ten, and the reads run
+# together, so this is as long as any one of them can be given.
+BALANCE_TIMEOUT_OVERRIDES = {"crustdata": 8.5}
+# A vendor that fails to answer one read keeps showing its last good balance,
+# marked with when it was read, for this long rather than going blank.
+BALANCE_KEEP_LAST_GOOD_SECONDS = 24 * 3600
 # Long enough that a page reload does not ask every vendor again, short enough
 # that a top-up shows within the minute.
 BALANCE_CACHE_SECONDS = 60
@@ -9394,6 +9401,8 @@ _balance_cache: dict = {}
 # panel shows it, so a vendor that never reads is not a mystery that needs the
 # Railway log to explain.
 _balance_notes: dict = {}
+# {vendor: (unix time, balance)} for the last read that gave a number.
+_balance_last_good: dict = {}
 
 
 def _balance_note(name: str, text: str) -> None:
@@ -9443,7 +9452,8 @@ async def _balance_fetch(name: str, method: str, url: str, headers: dict,
     printed, never the URL or a header.
     """
     try:
-        async with httpx.AsyncClient(timeout=BALANCE_TIMEOUT_SECONDS) as client:
+        timeout = BALANCE_TIMEOUT_OVERRIDES.get(name, BALANCE_TIMEOUT_SECONDS)
+        async with httpx.AsyncClient(timeout=timeout) as client:
             if method == "POST":
                 resp = await client.post(url, headers=headers, json=json_body)
             else:
@@ -9541,7 +9551,8 @@ async def crustdata_balance() -> Optional[dict]:
 
 
 async def enrichso_balance() -> Optional[dict]:
-    """GET /wallet/balance on the v3 API: {"success": true, "data": {"balance": n}}.
+    """GET /wallets/balance on the v3 API:
+    {"success": true, "data": {"organizationId", "balance", "currency", "asOf"}}.
 
     The spec takes the key as x-api-key or as a Bearer token. The search sends
     x-api-key with JSON Accept and Content-Type headers, so this does the same,
@@ -9550,7 +9561,7 @@ async def enrichso_balance() -> Optional[dict]:
     """
     if not settings.enrichso_api_key:
         return None
-    url = f"{ENRICHSO_BASE}/wallet/balance"
+    url = f"{ENRICHSO_BASE}/wallets/balance"
     common = {"Accept": "application/json", "Content-Type": "application/json"}
     status, body, _ = await _balance_fetch(
         "enrichso", "GET", url, {**common, "x-api-key": settings.enrichso_api_key})
@@ -9628,7 +9639,7 @@ def _moltsets_account(payload) -> Optional[dict]:
     """The account object from any of MoltSets' wrappers, or None."""
     if not isinstance(payload, dict):
         return None
-    if "credit_balance" in payload or "unlimited" in payload:
+    if any(k in payload for k in ("token_balance", "credit_balance", "unlimited")):
         return payload
     for key in ("results", "data", "account"):
         found = _moltsets_account(payload.get(key))
@@ -9694,12 +9705,24 @@ async def moltsets_balance() -> Optional[dict]:
                         else _balance_notes.get("moltsets", "no answer"))
             _balance_note("moltsets", f"tools: {rest_note}; MCP: {mcp_note}")
             return None
-    if account.get("unlimited") is True:
-        return {"remaining": None, "limit": None, "resets_on": None, "unit": "credits",
-                "breakdown": None, "unlimited": True}
-    balance = _balance(account.get("credit_balance"))
+    # REST answers token_balance (-1 when unlimited); the MCP tool's docs say
+    # credit_balance. Phone, validation and scrape tokens are separate
+    # subscriptions, shown beside the main balance when the account has them.
+    main_balance = account.get("token_balance")
+    if main_balance is None:
+        main_balance = account.get("credit_balance")
+    breakdown = {
+        "phone": _balance_number(account.get("phone_token_balance")) if account.get("phone_token_allowance") else None,
+        "validation": _balance_number(account.get("validation_token_balance")) if account.get("validation_token_allowance") else None,
+        "scrape": _balance_number(account.get("scrape_token_balance")) if account.get("scrape_token_allowance") else None,
+    }
+    breakdown = {k: v for k, v in breakdown.items() if v is not None} or None
+    if account.get("unlimited") is True or _balance_number(main_balance) == -1:
+        return {"remaining": None, "limit": None, "resets_on": None, "unit": "tokens",
+                "breakdown": breakdown, "unlimited": True}
+    balance = _balance(main_balance, breakdown=breakdown, unit="tokens")
     if balance is None:
-        _balance_note("moltsets", "account had no credit_balance")
+        _balance_note("moltsets", f"account had no token balance (fields: {_reply_fields(account)})")
     return balance
 
 
@@ -9731,6 +9754,14 @@ async def vendor_balances() -> dict:
                 print(f"{name} balance failed: {type(result).__name__}")
                 _balance_note(name, f"balance read failed ({type(result).__name__})")
                 result = None
+            if result:
+                _balance_last_good[name] = (time.time(), result)
+            else:
+                # One missed read should not blank a vendor that read fine a
+                # moment ago: keep its last good balance, marked with its age.
+                kept = _balance_last_good.get(name)
+                if kept and time.time() - kept[0] <= BALANCE_KEEP_LAST_GOOD_SECONDS:
+                    result = dict(kept[1], read_at=datetime.fromtimestamp(kept[0], tz=timezone.utc).isoformat())
             _balance_cache[name] = (now, result)
     return {n: _balance_cache[n][1] for n in names if _balance_cache.get(n, (0, None))[1]}
 
