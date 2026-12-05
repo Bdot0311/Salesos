@@ -438,3 +438,142 @@ class LiveBalanceReplyTests(EnrichAndMoltsetsBalanceTests):
         self.assertNotIn("read_at", first["crustdata"])
         self.assertEqual(second["crustdata"]["remaining"], 968)
         self.assertIn("read_at", second["crustdata"])
+
+
+class MoreVendorBalanceTests(unittest.TestCase):
+    """Brandon asked about the vendors still showing no balance. ColdIQ,
+    ContactOut, RouterGrowth, Treg and Monid publish a balance call; GetLeads
+    publishes none but some replies carry creditsRemaining."""
+
+    SETTINGS = {
+        "coldiq_api_key": "secret-coldiq",
+        "contactout_api_key": "secret-contactout",
+        "routergrowth_api_key": "secret-rg",
+        "treg_token": "secret-treg",
+        "treg_org_id": "outreign",
+        "getleads_api_key": "secret-getleads",
+    }
+
+    def setUp(self):
+        main._balance_cache.clear()
+        main._balance_notes.clear()
+        main._balance_last_good.clear()
+        main._balance_seen.clear()
+        self._saved = {k: getattr(main.settings, k) for k in self.SETTINGS}
+        for k, v in self.SETTINGS.items():
+            setattr(main.settings, k, v)
+        self._admin = main.settings.admin_api_key
+        main.settings.admin_api_key = "operator-key"
+
+    def tearDown(self):
+        main._balance_cache.clear()
+        main._balance_notes.clear()
+        main._balance_last_good.clear()
+        main._balance_seen.clear()
+        for k, v in self._saved.items():
+            setattr(main.settings, k, v)
+        main.settings.admin_api_key = self._admin
+
+    def run_seq(self, reader, replies):
+        calls = []
+        with patch.object(main.httpx, "AsyncClient", sequence_client(replies, calls)):
+            got = asyncio.run(reader())
+        return got, calls
+
+    def assert_no_secret_in_url(self, calls):
+        for _, url, _, _ in calls:
+            self.assertNotIn("secret", url)
+
+    def test_coldiq_reads_me_credits(self):
+        got, calls = self.run_seq(main.coldiq_balance, [(200, {
+            "balance": 1240.5, "usedThisMonth": 310, "usd_per_credit": 0.01,
+            "credit_rate_plan": "starter", "billing_scope": "personal"})])
+        self.assertEqual(got["remaining"], 1240.5)
+        self.assertEqual(got["breakdown"], {"used_this_month": 310})
+        self.assertEqual(calls[0][1], "https://api.coldiq.com/v1/me/credits")
+        self.assertEqual(calls[0][2]["Authorization"], "Bearer secret-coldiq")
+        self.assert_no_secret_in_url(calls)
+
+    def test_coldiq_unlimited(self):
+        got, _ = self.run_seq(main.coldiq_balance, [(200, {"balance": 0, "usedThisMonth": 5, "unlimited": True})])
+        self.assertTrue(got["unlimited"])
+
+    def test_contactout_reads_usage_stats_loosely(self):
+        got, calls = self.run_seq(main.contactout_balance, [(200, {
+            "status_code": 200, "usage": {"count": 100, "quota": 1000, "remaining": 900,
+                                           "phone_count": 5, "phone_remaining": 45}})])
+        self.assertEqual(got["remaining"], 900)
+        self.assertEqual(got["limit"], 1000)
+        self.assertEqual(got["breakdown"], {"phone": 45})
+        self.assertTrue(calls[0][1].startswith("https://api.contactout.com/v1/stats?period="))
+        self.assertEqual(calls[0][2]["token"], "secret-contactout")
+        self.assert_no_secret_in_url(calls)
+
+    def test_contactout_without_a_direct_key_is_paid_through_monid(self):
+        main.settings.contactout_api_key = None
+        got, calls = self.run_seq(main.contactout_balance, [])
+        self.assertIsNone(got)
+        self.assertEqual(calls, [])
+
+    def test_routergrowth_reads_the_available_dollars(self):
+        got, calls = self.run_seq(main.routergrowth_balance, [(200, {
+            "currency": "USD", "balance": "24.35", "reserved": "0.1", "available": "24.25",
+            "signup_credit": {"left": "0.72", "expires_at": "2026-11-04T09:30:01+00:00"}})])
+        self.assertEqual(got["remaining"], 24.25)
+        self.assertEqual(got["unit"], "usd")
+        self.assertEqual(got["breakdown"], {"held_by_running_calls": 0.1, "signup_credit": 0.72})
+        self.assertEqual(calls[0][1], "https://api.routergrowth.com/v1/wallet")
+
+    def test_treg_reads_micro_usd(self):
+        got, calls = self.run_seq(main.treg_balance, [(200, {
+            "balance_micro": 12_500_000, "balance_usd": "12.50", "held_micro": 250_000})])
+        self.assertEqual(got["remaining"], 12.5)
+        self.assertEqual(got["unit"], "usd")
+        self.assertEqual(got["breakdown"], {"held_by_running_calls": 0.25})
+        self.assertEqual(calls[0][1], "https://treg.to/orgs/outreign/balance")
+        self.assertEqual(calls[0][2]["X-Treg-Token"], "secret-treg")
+
+    def test_treg_never_reads_the_display_usd_field(self):
+        got, _ = self.run_seq(main.treg_balance, [(200, {"balance_usd": "12.50"})])
+        self.assertIsNone(got)
+        self.assertIn("micro-USD", main._balance_notes["treg"])
+
+    def test_treg_without_an_org_says_so(self):
+        main.settings.treg_org_id = None
+        got, calls = self.run_seq(main.treg_balance, [])
+        self.assertIsNone(got)
+        self.assertEqual(calls, [])
+        self.assertIn("TREG_ORG_ID", main._balance_notes["treg"])
+
+    def test_monid_wallet(self):
+        async def fake_monid(method, path, body=None):
+            self.assertEqual((method, path), ("GET", "/v1/wallet/balance"))
+            return 200, {"balance_cents": 1999}
+
+        with patch.object(main, "monid_configured", lambda: True), \
+                patch.object(main, "monid_call", fake_monid):
+            got = asyncio.run(main.monid_balance())
+        self.assertEqual(got["remaining"], 19.99)
+        self.assertEqual(got["unit"], "usd")
+
+    def test_getleads_shows_the_last_balance_a_reply_reported(self):
+        got = asyncio.run(main.getleads_balance())
+        self.assertIsNone(got)
+        self.assertIn("no balance call", main._balance_notes["getleads"])
+        main.balance_seen_in_reply("getleads", {"companies": [], "creditsRemaining": 4210})
+        got = asyncio.run(main.getleads_balance())
+        self.assertEqual(got["remaining"], 4210)
+        self.assertIn("read_at", got)
+
+    def test_status_says_contactout_is_paid_through_monid(self):
+        main.settings.contactout_api_key = None
+
+        async def nothing():
+            return None
+
+        readers = {name: nothing for name in main.BALANCE_READERS}
+        with patch.object(main, "BALANCE_READERS", readers), \
+                patch.object(main, "monid_configured", lambda: True):
+            out = asyncio.run(main.providers_status(x_admin_key="operator-key"))
+        rows = {p["provider"]: p for p in out["providers"]}
+        self.assertEqual(rows["contactout"]["balance_via"], "monid")

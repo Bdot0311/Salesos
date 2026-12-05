@@ -3048,6 +3048,7 @@ async def getleads_call(path: str, body: dict) -> dict:
     if isinstance(payload, dict):
         provider_note_exhausted("getleads", bool(payload.get("credits_exhausted")),
                                 "GetLeads")
+        balance_seen_in_reply("getleads", payload)
     return payload
 
 
@@ -9673,6 +9674,182 @@ def _sse_json(text: str):
     return found
 
 
+async def coldiq_balance() -> Optional[dict]:
+    """GET /v1/me/credits: {balance, usedThisMonth, unlimited, upgrade{state, low_at}}."""
+    if not settings.coldiq_api_key:
+        return None
+    body = await _balance_request("coldiq", "GET", f"{COLDIQ_BASE}/v1/me/credits",
+                                  {"Authorization": f"Bearer {settings.coldiq_api_key}",
+                                   "Accept": "application/json"})
+    if body is None:
+        return None
+    if body.get("unlimited") is True:
+        return {"remaining": None, "limit": None, "resets_on": None, "unit": "credits",
+                "breakdown": None, "unlimited": True}
+    remaining = _balance_number(body.get("balance"))
+    if remaining is None:
+        _balance_note("coldiq", f"reply had no balance (fields: {_reply_fields(body)})")
+        return None
+    return _balance(remaining, breakdown={
+        "used_this_month": _balance_number(body.get("usedThisMonth"))})
+
+
+def _contactout_period() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m")
+
+
+async def contactout_balance() -> Optional[dict]:
+    """GET /v1/stats?period=YYYY-MM with the `token` header.
+
+    Its prepaid and postpaid answers differ and neither is published in a form
+    we could read, so `usage` (or the top level) is read loosely: `remaining`
+    is the headline, `quota` the limit, and every other `*_remaining` beside
+    it. Only with a direct key: without one ContactOut is paid through Monid.
+    """
+    if not settings.contactout_api_key:
+        return None
+    status, body, _ = await _balance_fetch(
+        "contactout", "GET", f"{CONTACTOUT_BASE}/v1/stats?period={_contactout_period()}",
+        {"token": settings.contactout_api_key, "Accept": "application/json"})
+    if status != 200 or not isinstance(body, dict):
+        return None
+    usage = body.get("usage") if isinstance(body.get("usage"), dict) else body
+    remaining = _balance_number(usage.get("remaining"))
+    breakdown = {k[: -len("_remaining")]: _balance_number(v) for k, v in usage.items()
+                 if k.endswith("_remaining") and _balance_number(v) is not None}
+    if remaining is None and not breakdown:
+        _balance_note("contactout", f"reply had no remaining credits (fields: {_reply_fields(usage)})")
+        return None
+    return _balance(remaining, usage.get("quota"), breakdown=breakdown or None)
+
+
+def _dollars(value, field: str = "") -> Optional[float]:
+    """A money amount in dollars from a string or number; *_micro fields are
+    micro-USD and *_cents fields cents."""
+    n = _balance_number(value)
+    if n is None:
+        return None
+    if field.endswith("_micro"):
+        return round(n / 1_000_000, 2)
+    if field.endswith("_cents"):
+        return round(n / 100, 2)
+    return round(float(n), 2)
+
+
+def _find_money(obj, preferred=("available_micro", "balance_micro", "available", "balance",
+                                "available_usd", "balance_usd", "amount"), depth: int = 0):
+    """(dollars, field) for the first money-like field, looking into `data`,
+    `wallet` and `balance` objects."""
+    if not isinstance(obj, dict) or depth > 3:
+        return None, None
+    for key in preferred:
+        if key in obj and not isinstance(obj[key], dict):
+            amount = _dollars(obj[key], key)
+            if amount is not None:
+                return amount, key
+    for wrapper in ("data", "wallet", "balance", "account"):
+        found = _find_money(obj.get(wrapper), preferred, depth + 1)
+        if found[0] is not None:
+            return found
+    return None, None
+
+
+async def routergrowth_balance() -> Optional[dict]:
+    """GET /v1/wallet: {"currency": "USD", "balance", "reserved", "available",
+    "signup_credit": {"left", "expires_at"}}, dollar amounts as decimal strings."""
+    if not settings.routergrowth_api_key:
+        return None
+    body = await _balance_request("routergrowth", "GET", f"{ROUTERGROWTH_BASE}/wallet",
+                                  {"Authorization": f"Bearer {settings.routergrowth_api_key}",
+                                   "Accept": "application/json",
+                                   "X-RouterGrowth-Client": ROUTERGROWTH_CLIENT})
+    if body is None:
+        return None
+    available = _dollars(body.get("available"))
+    if available is None:
+        available = _dollars(body.get("balance"))
+    if available is None:
+        _balance_note("routergrowth", f"reply had no balance (fields: {_reply_fields(body)})")
+        return None
+    signup = body.get("signup_credit") if isinstance(body.get("signup_credit"), dict) else {}
+    return _balance(available, breakdown={
+        "held_by_running_calls": _dollars(body.get("reserved")),
+        "signup_credit": _dollars(signup.get("left")),
+    }, unit="usd")
+
+
+async def treg_balance() -> Optional[dict]:
+    """GET /orgs/{org}/balance: integer micro-USD amounts (`*_micro`) with
+    display-only USD twins, which are never computed against."""
+    if not settings.treg_token:
+        return None
+    if not settings.treg_org_id:
+        _balance_note("treg", "TREG_ORG_ID is not set on the lead service")
+        return None
+    url = f"{settings.treg_base_url.rstrip('/')}/orgs/{quote(settings.treg_org_id, safe='')}/balance"
+    body = await _balance_request("treg", "GET", url, {"X-Treg-Token": settings.treg_token,
+                                                       "Accept": "application/json"})
+    if body is None:
+        return None
+    amount, _ = _find_money(body, ("available_micro", "balance_micro", "credit_micro",
+                                   "remaining_micro"))
+    if amount is None:
+        _balance_note("treg", f"reply had no micro-USD balance (fields: {_reply_fields(body)})")
+        return None
+    held, _ = _find_money(body, ("held_micro", "holds_micro", "in_flight_micro", "reserved_micro"))
+    return _balance(amount, breakdown={"held_by_running_calls": held}, unit="usd")
+
+
+async def monid_balance() -> Optional[dict]:
+    """GET /v1/wallet/balance. ContactOut, Apollo and Hunter are paid from
+    this one wallet when there is no direct key, so it is what to top up."""
+    if not monid_configured():
+        return None
+    status, body = await monid_call("GET", "/v1/wallet/balance")
+    if status != 200 or not isinstance(body, dict):
+        _balance_note("monid", f"balance call answered {status}" if status else "did not answer")
+        return None
+    amount, _ = _find_money(body, ("available_micro", "balance_micro", "available_cents",
+                                   "balance_cents", "available", "balance", "balance_usd", "amount"))
+    if amount is None:
+        _balance_note("monid", f"reply had no balance (fields: {_reply_fields(body)})")
+        return None
+    return _balance(amount, unit="usd")
+
+
+# Vendors with no balance call whose ordinary replies sometimes say what is
+# left: {vendor: (unix time, remaining)}.
+_balance_seen: dict = {}
+
+
+def balance_seen_in_reply(name: str, payload) -> None:
+    if not isinstance(payload, dict):
+        return
+    for holder in (payload, payload.get("meta"), payload.get("metadata")):
+        if not isinstance(holder, dict):
+            continue
+        for key in ("creditsRemaining", "credits_remaining", "remaining_credits"):
+            n = _balance_number(holder.get(key))
+            if n is not None:
+                _balance_seen[name] = (time.time(), n)
+                return
+
+
+async def getleads_balance() -> Optional[dict]:
+    """GetLeads publishes no balance call. Some replies carry creditsRemaining,
+    so the last one seen is shown, marked with when it was seen."""
+    if not settings.getleads_api_key:
+        return None
+    seen = _balance_seen.get("getleads")
+    if not seen:
+        _balance_note("getleads", "GetLeads has no balance call; it shows after a search reports one")
+        return None
+    balance = _balance(seen[1])
+    if balance:
+        balance["read_at"] = datetime.fromtimestamp(seen[0], tz=timezone.utc).isoformat()
+    return balance
+
+
 async def moltsets_balance() -> Optional[dict]:
     """The get_account tool, which reports `credit_balance` and `unlimited`.
 
@@ -9726,10 +9903,10 @@ async def moltsets_balance() -> Optional[dict]:
     return balance
 
 
-# Only vendors that publish a balance call. The rest (ColdIQ, GetLeads,
-# Bytemine, RouterGrowth, ContactOut, Monid, Hunter, Treg) answer 402 when
-# empty but offer no way to ask how much is left, so the panel shows only
-# whether they are answering.
+# Every vendor that publishes a balance call, plus GetLeads, read from what its
+# replies report. Bytemine publishes none (its replies say only credits_used),
+# and Hunter is paid through Monid, so the panel shows only whether they are
+# answering.
 BALANCE_READERS = {
     "fiber": fiber_balance,
     "crustdata": crustdata_balance,
@@ -9737,6 +9914,12 @@ BALANCE_READERS = {
     "wiza": wiza_balance,
     "findymail": findymail_balance,
     "moltsets": moltsets_balance,
+    "coldiq": coldiq_balance,
+    "contactout": contactout_balance,
+    "routergrowth": routergrowth_balance,
+    "treg": treg_balance,
+    "monid": monid_balance,
+    "getleads": getleads_balance,
 }
 
 
@@ -9812,6 +9995,9 @@ async def providers_status(x_admin_key: Optional[str] = Header(default=None)):
     for row in providers:
         if row["provider"] in balances:
             row["balance"] = balances[row["provider"]]
+        elif row["provider"] == "contactout" and contactout_routed_via_monid():
+            # No direct key: ContactOut is paid from the Monid wallet.
+            row["balance_via"] = "monid"
         elif row["provider"] in BALANCE_READERS and _balance_notes.get(row["provider"]):
             # Why a vendor that publishes a balance call shows no number.
             row["balance_note"] = _balance_notes[row["provider"]]
