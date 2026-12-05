@@ -59,6 +59,7 @@ KEYS = {
 class VendorBalanceTests(unittest.TestCase):
     def setUp(self):
         main._balance_cache.clear()
+        main._balance_last_good.clear()
         self._saved = {k: getattr(main.settings, k) for k in KEYS}
         for k, v in KEYS.items():
             setattr(main.settings, k, v)
@@ -67,6 +68,7 @@ class VendorBalanceTests(unittest.TestCase):
 
     def tearDown(self):
         main._balance_cache.clear()
+        main._balance_last_good.clear()
         for k, v in self._saved.items():
             setattr(main.settings, k, v)
         main.settings.admin_api_key = self._admin
@@ -104,7 +106,7 @@ class VendorBalanceTests(unittest.TestCase):
     def test_enrichso_reads_the_wallet(self):
         got, calls = self.read(main.enrichso_balance, 200, {"success": True, "data": {"balance": 840}})
         self.assertEqual(got["remaining"], 840)
-        self.assertTrue(calls[0][1].endswith("/api/v3/wallet/balance"))
+        self.assertTrue(calls[0][1].endswith("/api/v3/wallets/balance"))
         self.assertEqual(calls[0][2]["x-api-key"], "sk_secret-enrich")
         self.assert_key_not_in_url(calls, "secret-enrich")
 
@@ -261,6 +263,7 @@ class EnrichAndMoltsetsBalanceTests(unittest.TestCase):
     def setUp(self):
         main._balance_cache.clear()
         main._balance_notes.clear()
+        main._balance_last_good.clear()
         self._saved = {k: getattr(main.settings, k) for k in KEYS}
         for k, v in KEYS.items():
             setattr(main.settings, k, v)
@@ -270,6 +273,7 @@ class EnrichAndMoltsetsBalanceTests(unittest.TestCase):
     def tearDown(self):
         main._balance_cache.clear()
         main._balance_notes.clear()
+        main._balance_last_good.clear()
         for k, v in self._saved.items():
             setattr(main.settings, k, v)
         main.settings.admin_api_key = self._admin
@@ -354,3 +358,83 @@ class EnrichAndMoltsetsBalanceTests(unittest.TestCase):
         rows = {p["provider"]: p for p in out["providers"]}
         self.assertEqual(rows["enrichso"]["balance_note"], "balance call answered 403")
         self.assertNotIn("balance", rows["enrichso"])
+
+
+class LiveBalanceReplyTests(EnrichAndMoltsetsBalanceTests):
+    """What the live card showed after the first fix: Enrich.so answered 404
+    (the path is /wallets/balance, plural), MoltSets' REST reply carries
+    token_balance rather than credit_balance, and Crustdata timed out at six
+    seconds though it had read fine minutes before."""
+
+    def test_enrichso_asks_the_documented_wallets_path(self):
+        body = {"success": True, "data": {"organizationId": "org", "balance": 25000,
+                                          "currency": "credits", "asOf": "2025-06-03T14:22:10.000Z"}}
+        got, calls = self.run_seq(main.enrichso_balance, [(200, body)])
+        self.assertEqual(got["remaining"], 25000)
+        self.assertEqual(calls[0][1], "https://dev.enrich.so/api/v3/wallets/balance")
+
+    def test_moltsets_reads_token_balance_from_the_rest_reply(self):
+        body = {"status": "ok", "metadata": {}, "results": {
+            "plan": "free", "token_balance": 640, "unlimited": False,
+            "phone_token_balance": 20, "phone_token_allowance": 50,
+            "validation_token_balance": 0, "validation_token_allowance": 0,
+            "scrape_token_balance": 0, "scrape_token_allowance": 0}}
+        got, calls = self.run_seq(main.moltsets_balance, [(200, body)])
+        self.assertEqual(got["remaining"], 640)
+        self.assertEqual(got["unit"], "tokens")
+        self.assertEqual(got["breakdown"], {"phone": 20})
+        self.assertEqual(len(calls), 1)
+
+    def test_moltsets_minus_one_is_unlimited_not_a_balance(self):
+        got, _ = self.run_seq(main.moltsets_balance,
+                              [(200, {"status": "ok", "results": {"token_balance": -1, "unlimited": False}})])
+        self.assertTrue(got["unlimited"])
+        self.assertIsNone(got["remaining"])
+
+    def test_moltsets_names_the_fields_when_it_finds_no_balance(self):
+        got, _ = self.run_seq(main.moltsets_balance,
+                              [(200, {"status": "ok", "results": {"plan": "pro", "unlimited": False}})])
+        self.assertIsNone(got)
+        self.assertIn("fields: plan, unlimited", main._balance_notes["moltsets"])
+
+    def test_crustdata_gets_a_longer_timeout(self):
+        seen = {}
+
+        class Client:
+            def __init__(self, *a, **k):
+                seen.update(k)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def get(self, url, headers=None, params=None):
+                return FakeTextResp(200, {"account": {"credits": 968}})
+
+        with patch.object(main.httpx, "AsyncClient", Client):
+            got = asyncio.run(main.crustdata_balance())
+        self.assertEqual(got["remaining"], 968)
+        self.assertGreater(seen["timeout"], main.BALANCE_TIMEOUT_SECONDS)
+        self.assertLess(seen["timeout"], 10)
+
+    def test_a_missed_read_keeps_the_last_good_balance_with_its_age(self):
+        answers = [main._balance(968), None]
+
+        async def crust():
+            return answers.pop(0)
+
+        async def nothing():
+            return None
+
+        readers = {name: nothing for name in main.BALANCE_READERS}
+        readers["crustdata"] = crust
+        with patch.object(main, "BALANCE_READERS", readers):
+            first = asyncio.run(main.vendor_balances())
+            main._balance_cache.clear()
+            second = asyncio.run(main.vendor_balances())
+        self.assertEqual(first["crustdata"]["remaining"], 968)
+        self.assertNotIn("read_at", first["crustdata"])
+        self.assertEqual(second["crustdata"]["remaining"], 968)
+        self.assertIn("read_at", second["crustdata"])
